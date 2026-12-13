@@ -1,0 +1,200 @@
+name: Build Lively (portable x64)
+
+# Builds Lively Wallpaper from source at a chosen commit and uploads a portable zip.
+# Run it from the Actions tab: "Build Lively (portable x64)" -> "Run workflow".
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to build
+        required: true
+        default: 25a0a5f4ed1988ff42117d3a17feb321062237fe
+      source_repo:
+        description: Repository to build from
+        required: true
+        default: lively-community/lively
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_NOLOGO: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      COMMIT: ${{ inputs.commit }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+
+    steps:
+      - name: Check out Lively source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.commit }}
+          path: lively
+          lfs: false
+
+      - name: Set up .NET 9 SDK
+        id: dotnet
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Pin the build to that SDK
+        working-directory: lively/src/Lively
+        env:
+          SDK_VERSION: ${{ steps.dotnet.outputs.dotnet-version }}
+        run: |
+          # The runner may also have newer SDKs; build with the one Lively targets.
+          if ($env:SDK_VERSION) {
+            @{ sdk = @{ version = $env:SDK_VERSION; rollForward = 'latestPatch' } } |
+              ConvertTo-Json | Set-Content global.json
+            Get-Content global.json
+          } else {
+            'setup-dotnet did not report a version; using the default SDK.'
+          }
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Make sure the .NET Framework 4.7.2 targeting pack is installed
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ref = Join-Path ${env:ProgramFiles(x86)} 'Reference Assemblies/Microsoft/Framework/.NETFramework/v4.7.2'
+          if (Test-Path $ref) {
+            'Found the 4.7.2 targeting pack.'
+          } else {
+            'Installing the 4.7.2 targeting pack...'
+            choco install netfx-4.7.2-devpack -y --no-progress
+          }
+
+      - name: Work out names and paths
+        id: meta
+        run: |
+          $short = $env:COMMIT.Substring(0, [Math]::Min(7, $env:COMMIT.Length))
+          "short=$short" >> $env:GITHUB_OUTPUT
+          "STAGE=$env:GITHUB_WORKSPACE/stage" >> $env:GITHUB_ENV
+          "SRC=$env:GITHUB_WORKSPACE/lively/src/Lively" >> $env:GITHUB_ENV
+
+      - name: Build the whole solution (Release, x64)
+        working-directory: lively/src/Lively
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild Lively.sln -restore -m -nologo -verbosity:minimal `
+            -p:Configuration=Release -p:Platform=x64
+
+      - name: Publish the core app (Lively.exe)
+        working-directory: lively/src/Lively
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild Lively/Lively.csproj -restore -t:Publish -nologo -verbosity:minimal `
+            -p:Configuration=Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 `
+            -p:SelfContained=false -p:RollForward=Major "-p:PublishDir=$env:STAGE/"
+
+      - name: Publish the settings app (plugins/UI)
+        working-directory: lively/src/Lively
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          msbuild Lively.UI.WinUI/Lively.UI.WinUI.csproj -restore -t:Publish -nologo -verbosity:minimal `
+            -p:Configuration=Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 `
+            -p:SelfContained=false -p:RollForward=Major "-p:PublishDir=$env:STAGE/plugins/UI/"
+
+      - name: Copy the players and watchdog into plugins
+        run: |
+          # Folder names come from Lively.Common/Constants.cs (PlayerPartialPaths)
+          # and the watchdog/UI launch code in the core app.
+          $map = @(
+            @{ From = 'Lively.Player.CefSharp/bin/x64/Release';  To = 'plugins/cef';      Exe = 'Lively.Player.CefSharp.exe' },
+            @{ From = 'Lively.Player.WebView2/bin/x64/Release';  To = 'plugins/webview2'; Exe = 'Lively.Player.WebView2.exe' },
+            @{ From = 'Lively.Player.Wmf/bin/x64/Release';       To = 'plugins/wmf';      Exe = 'Lively.Player.Wmf.exe' },
+            @{ From = 'Lively.Player.Vlc/bin/Release';           To = 'plugins/libvlc';   Exe = 'Lively.Player.Vlc.exe' },
+            @{ From = 'Lively.Utility.Watchdog/bin/x64/Release'; To = 'plugins/Watchdog'; Exe = 'Lively.Utility.Watchdog.exe' }
+          )
+          foreach ($m in $map) {
+            $from = Join-Path $env:SRC $m.From
+            $to = Join-Path $env:STAGE $m.To
+            if (-not (Test-Path (Join-Path $from $m.Exe))) {
+              Get-ChildItem (Split-Path $from) -Recurse -Filter $m.Exe -ErrorAction SilentlyContinue |
+                ForEach-Object { "  found instead: $($_.FullName)" }
+              throw "Missing $($m.Exe) in $from"
+            }
+            New-Item -ItemType Directory -Force $to | Out-Null
+            Copy-Item (Join-Path $from '*') $to -Recurse -Force
+            "Copied $($m.Exe) -> $($m.To)"
+          }
+
+          # The core app still launches these by their older file names.
+          function Copy-AltName($dir, $name, $alt) {
+            $d = Join-Path $env:STAGE $dir
+            Copy-Item (Join-Path $d "$name.exe") (Join-Path $d "$alt.exe") -Force
+            $cfg = Join-Path $d "$name.exe.config"
+            if (Test-Path $cfg) { Copy-Item $cfg (Join-Path $d "$alt.exe.config") -Force }
+          }
+          Copy-AltName 'plugins/wmf' 'Lively.Player.Wmf' 'Lively.PlayerWmf'
+          Copy-AltName 'plugins/Watchdog' 'Lively.Utility.Watchdog' 'Lively.Watchdog'
+
+      - name: Add mpv (the default video player)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tmp = Join-Path $env:RUNNER_TEMP 'mpv'
+          New-Item -ItemType Directory -Force $tmp | Out-Null
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-x86_64-2*-git-*.7z' --dir $tmp
+          $archive = Get-ChildItem $tmp -Filter '*.7z' | Sort-Object Name | Select-Object -Last 1
+          if (-not $archive) { throw 'No mpv archive was downloaded.' }
+          $out = Join-Path $tmp 'extracted'
+          7z x $archive.FullName "-o$out" -y | Out-Null
+          $dest = Join-Path $env:STAGE 'plugins/mpv'
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          Copy-Item (Join-Path $out '*') $dest -Recurse -Force
+          foreach ($junk in 'installer', 'doc', 'updater.bat') {
+            Remove-Item (Join-Path $dest $junk) -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path (Join-Path $dest 'mpv.exe'))) { throw 'mpv.exe is missing after extraction.' }
+          "mpv build: $($archive.Name)"
+          "MPV_BUILD=$($archive.Name)" >> $env:GITHUB_ENV
+
+      - name: Tidy up and write a readme
+        run: |
+          Get-ChildItem $env:STAGE -Recurse -Include '*.pdb' | Remove-Item -Force
+          $ver = (Get-Item (Join-Path $env:STAGE 'Lively.exe')).VersionInfo.FileVersion
+          $readme = @"
+          Lively Wallpaper $ver - portable build
+          Source: https://github.com/$env:SOURCE_REPO/commit/$env:COMMIT
+          mpv: $env:MPV_BUILD
+
+          Before the first run, install these if you don't have them:
+            1. .NET 10 Desktop Runtime (x64): https://dotnet.microsoft.com/download/dotnet/10.0
+               Lively targets .NET 9, which is out of support; this build is set to roll
+               forward, so it runs on .NET 10 when .NET 9 isn't installed.
+            2. Visual C++ 2015-2022 Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe
+
+          Then run Lively.exe. Settings and wallpapers are stored in %LocalAppData%\Lively Wallpaper.
+          The sample wallpapers from the official installer are not in the source code,
+          so the library starts empty: add your own videos or pages.
+          "@
+          Set-Content -Path (Join-Path $env:STAGE 'README-portable.txt') -Value $readme -Encoding utf8
+          "Lively.exe version: $ver"
+          foreach ($cfg in 'Lively.runtimeconfig.json', 'plugins/UI/Lively.UI.WinUI.runtimeconfig.json') {
+            $p = Join-Path $env:STAGE $cfg
+            if (-not (Test-Path $p)) { throw "Missing $cfg" }
+            $rf = (Get-Content $p -Raw | ConvertFrom-Json).runtimeOptions.rollForward
+            if ($rf -ne 'Major') { throw "$cfg has rollForward '$rf', expected 'Major'" }
+            "$cfg -> rollForward: $rf"
+          }
+          Get-ChildItem $env:STAGE -Directory -Recurse -Depth 1 | ForEach-Object { $_.FullName.Substring($env:STAGE.Length) }
+
+      - name: Upload the portable build
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lively-${{ steps.meta.outputs.short }}-portable-x64
+          path: stage/
+          if-no-files-found: error
+          retention-days: 30
